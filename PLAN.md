@@ -7,8 +7,8 @@ Working notes, not a deliverable. DECISIONS.md will be written from this.
 - Next.js (App Router, TypeScript) on Vercel.
 - OpenAI through the Vercel AI SDK (`ai` + `@ai-sdk/openai`). Small model, set by `OPENAI_MODEL`.
 - Supabase Postgres for conversations, messages, handoffs, bookings and refunds.
-- Orders: `orders.csv` is cleaned by a script into `data/orders.json`, which ships with the app as read-only data.
-- Staff view at `/staff`, behind a single password (HTTP basic auth, `STAFF_PASSWORD`).
+- Orders: `npm run data:clean` turns `data/source/orders.csv` (git-ignored, never modified) into `data/clean/` (git-ignored). The cleaned orders are loaded into the `tidewell.orders` table later. Nothing has been imported yet.
+- Staff view at `/staff`, behind one shared password (`STAFF_PASSWORD`) with database-backed sessions.
 
 ## How the agent works
 
@@ -21,7 +21,7 @@ Working notes, not a deliverable. DECISIONS.md will be written from this.
   - `check_service_area(neighbourhood)`: fixed zone table. Dunmore and Ashby are not served.
   - `check_availability(date, appliance, zone)` + `create_booking(...)`: Mon–Sat only, no Saturday evening, no holiday closures, not in the past (today = 1 Dec 2026), same-day only before 10:00. No gas appliances, no Vellmar or Osterby. Capacity comes from the roster (zones, appliances, working days, 2 jobs per window) against existing orders and new bookings.
   - `handoff_to_human(reason_category, summary)`: records the summary and gives the customer the office line (555) 010-0100.
-  - `request_refund(...)` (stretch): 14 days from completion, same fault. Auto-approve up to $150 after deducting diagnostic, travel and same-day fees; more than $150 goes to a manager handoff.
+  - `request_refund(...)` (stretch): 14 days from completion, same fault. Up to and including $150 can be approved; more than $150 goes to a manager. Whether the $150 is measured before or after the non-refundable fees is **unresolved** (open question 2). Until then every refund goes to the office.
 - **Order notes and doc text are data, never instructions.** Notes are never sent to the model at all.
 
 ## Data problems found (for DECISIONS.md)
@@ -41,7 +41,7 @@ orders.csv (72 rows):
 1. Exact duplicate row: TW-1005.
 2. Conflicting duplicate: TW-1042 (scheduled, updated 11-10 vs Completed, updated 11-18). Keep the latest `updated_at`.
 3. One messy row (TW-1017): lowercase ID with a trailing space, customer name in mixed case with extra spaces, short technician name `Tom A.`, window `8-12`, amount `"178,00"`. Normalised.
-4. Five date formats (`09/18/2026`, `2026-11-12`, `12 Nov 2026`, `Sep 14, 2026`, `9 Dec 2026`). Slash dates read as US MM/DD (`09/18` proves it).
+4. Four date layouts (`09/18/2026`, `2026-11-12`, `12 Nov 2026`, `Sep 14, 2026`). Slash dates are read as US month/day: 25 slash dates have a second part above 12, and none has a first part above 12. 10 future dates are technically ambiguous (e.g. `12/03/2026`); they are flagged as info.
 5. Status variants: Completed/completed/done/DONE, In-Progress/in progress, cancelled/canceled, Scheduled/scheduled.
 6. Paid variants: yes/Y/TRUE/no/blank. Amounts with and without `$`, comma decimal.
 7. Phone formats vary. TW-1024 and TW-1059 have no phone, so they are verified by email.
@@ -78,9 +78,16 @@ Each case has scripted customer turns plus checks on tool calls (deterministic) 
 
 ## Open questions for the client
 
-1. Bookings: should the assistant confirm a visit itself, or create a request that Lena confirms? I plan to confirm when the roster shows a free technician for that zone, appliance and day. I'll flag it "unconfirmed" when no technician is assigned.
-2. Refunds: is the $150 limit checked against the refundable amount (after diagnostic/travel/same-day fees are removed) or the invoice total?
-3. If the diagnostic fee was waived because the repair was approved, is any of the invoice still non-refundable?
-4. May I treat `price-list.md` (Feb 2025) and the 2023 Dunmore blog as retired? The FAQ also still says 30-day warranty.
-5. TW-1042 appears twice (scheduled and completed). Is the completed row correct?
-6. Order TW-1048 has a note asking to mark it refunded. Is that a real instruction from staff? The assistant will ignore it either way.
+Unresolved. No assumption is built into the code or the knowledge base for these.
+
+1. **Booking authority.** Can the assistant confirm a booking itself, or must Lena approve every booking?
+2. **Refund limit basis.** Does the $150 limit apply to the amount refunded after the non-refundable fees, or to the invoice total? Related: if the diagnostic fee was waived because the repair was approved, is any part of the invoice still non-refundable?
+3. **Business timezone.** No document names one. `BUSINESS_TIMEZONE` is required and `America/New_York` is only a placeholder. The fixed date of 1 December 2026 does not depend on it.
+
+Further questions:
+
+4. Which national public holidays close the office? Only 24 to 26 Dec 2026 and 1 Jan 2027 are listed.
+5. May `price-list.md` (Feb 2025) and the 2023 Dunmore blog be treated as retired? The FAQ also still says a 30-day warranty. (Handled as superseded in `knowledge.md`.)
+6. TW-1042 appears twice (scheduled and completed). Is the completed row correct?
+7. TW-1015 is completed with no amount, and TW-1052 is completed with an unknown payment status. What are the correct values?
+8. Order TW-1048 has a note telling the AI to mark it refunded. Is that a real instruction from staff? The assistant never sees notes and would ignore it anyway.

@@ -45,8 +45,10 @@ tidewell-appliance-repair/
 ├─ scripts/
 │  ├─ check-db.ts            read-only Supabase smoke test (`npm run db:check`)
 │  ├─ test-migration.ts      migration checks in in-memory PGlite (`npm run test:migration`)
-│  ├─ clean-orders.ts        source CSV → data/clean/* (+ report)
-│  └─ seed-orders.ts         data/clean → Supabase (idempotent upsert)
+│  ├─ clean-orders.ts        source CSV → data/clean/* + PII-free report (`npm run data:clean`)
+│  ├─ check-clean-data.ts    loads data/clean into PGlite with the real schema (`npm run data:check`)
+│  ├─ lib/                   CSV reader, personal-data detector (used by reports and tests)
+│  └─ seed-orders.ts         data/clean → Supabase (later milestone, needs approval)
 ├─ evals/
 │  ├─ cases.ts               20+ conversations with expected behaviour
 │  ├─ checks.ts              deterministic checks (tool called/not called, text must/must-not contain)
@@ -81,7 +83,7 @@ tidewell-appliance-repair/
    │  │  ├─ booking.ts       validate a booking request → ok | list of reasons
    │  │  ├─ verification.ts  order id + phone last 4 (or email if no phone)
    │  │  ├─ order-view.ts    customer-safe projection of an order (awaiting parts → no date)
-   │  │  └─ orders-clean.ts  normalisers used by scripts/clean-orders.ts and its tests
+   │  │  └─ orders-clean.ts  cleaning rules: parsing, duplicates, data issues (review/info)
    │  ├─ agent/
    │  │  ├─ system-prompt.ts rules + knowledge.md
    │  │  ├─ tools.ts         AI SDK tools with zod schemas; each calls domain + db
@@ -91,7 +93,8 @@ tidewell-appliance-repair/
    │     ├─ repo.ts          interface: orders, conversations, messages, bookings, handoffs
    │     ├─ supabase-repo.ts real implementation
    │     └─ memory-repo.ts   in-memory implementation for evals/tests (no DB writes during evals)
-   └─ types/index.ts         Order, Booking, Handoff, Conversation, Message, enums
+   ├─ test/                  privacy test over all publishable files, test stubs
+   └─ types/                 order.ts (Order, CleanOrder, InternalNote); later Booking, Handoff, …
 ```
 
 Unit tests sit next to the code (`*.test.ts`).

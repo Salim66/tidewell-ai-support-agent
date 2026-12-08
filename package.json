@@ -16,7 +16,9 @@
     "format": "prettier --write .",
     "db:check": "tsx --env-file=.env.local scripts/check-db.ts",
     "test:migration": "tsx scripts/test-migration.ts",
-    "verify": "npm run typecheck && npm run lint && npm test && npm run test:migration"
+    "verify": "npm run typecheck && npm run lint && npm test && npm run test:migration",
+    "data:clean": "tsx scripts/clean-orders.ts",
+    "data:check": "tsx scripts/check-clean-data.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
@@ -35,8 +37,10 @@
     "@types/node": "^22.20.7",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "csv-parse": "^7.0.3",
     "eslint": "^10.16.0",
     "eslint-config-next": "16.4.6",
+    "ignore": "7.0.17",
     "prettier": "^3.10.2",
     "prettier-plugin-tailwindcss": "^0.8.1",
     "tailwindcss": "^4.3.5",
