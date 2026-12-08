@@ -133,6 +133,25 @@ export async function createTestDatabase() {
     }
   }
 
+  /**
+   * Real Supabase (PostgREST) always sends values as JSON over HTTP, so a
+   * jsonb column naturally gets a JSON array/object. The raw Postgres wire
+   * protocol used here has no such column-type awareness, and node-pg's
+   * default parameter binding would otherwise send a plain JS array as a
+   * SQL array literal, not JSON — so any array/plain-object value is
+   * JSON-encoded before binding (everything else passes through unchanged).
+   */
+  function toParam(value: unknown): unknown {
+    if (
+      value !== null &&
+      typeof value === 'object' &&
+      !(value instanceof Date)
+    ) {
+      return JSON.stringify(value)
+    }
+    return value
+  }
+
   type FilterOp = 'eq' | 'in' | 'gte' | 'lt'
   interface Filter {
     col: string
@@ -210,24 +229,31 @@ export async function createTestDatabase() {
         return builder
       },
       insert(row: Record<string, unknown>) {
+        const keys = Object.keys(row)
+        const params = keys.map((k) => toParam(row[k]))
+        const run = async (returning?: string): Promise<Result> => {
+          const sql = keys.length
+            ? `insert into tidewell.${table} (${keys.join(', ')}) values (${keys
+                .map((_, i) => `$${i + 1}`)
+                .join(', ')})${returning ? ` returning ${returning}` : ''}`
+            : `insert into tidewell.${table} default values${returning ? ` returning ${returning}` : ''}`
+          const r = await asServiceRole(sql, params)
+          if (!returning) return { data: null, error: r.error }
+          if (r.error || !r.data) return r
+          return { data: r.data[0] ?? null, error: null }
+        }
         return {
+          // Bare `.insert(row)` is itself awaitable, matching real
+          // supabase-js: no `.select()` means PostgREST's default
+          // `Prefer: return=minimal` — no row data comes back.
+          then(
+            onFulfilled: (r: Result) => unknown,
+            onRejected?: (e: unknown) => unknown,
+          ) {
+            return run().then(onFulfilled, onRejected)
+          },
           select(cols: string) {
-            return {
-              async single(): Promise<Result> {
-                const keys = Object.keys(row)
-                const sql = keys.length
-                  ? `insert into tidewell.${table} (${keys.join(', ')}) values (${keys
-                      .map((_, i) => `$${i + 1}`)
-                      .join(', ')}) returning ${cols}`
-                  : `insert into tidewell.${table} default values returning ${cols}`
-                const r = await asServiceRole(
-                  sql,
-                  keys.map((k) => row[k]),
-                )
-                if (r.error || !r.data) return r
-                return { data: r.data[0] ?? null, error: null }
-              },
-            }
+            return { single: () => run(cols) }
           },
         }
       },
@@ -244,7 +270,7 @@ export async function createTestDatabase() {
           ) {
             const run = async (): Promise<Result> => {
               const keys = Object.keys(row)
-              const params: unknown[] = keys.map((k) => row[k])
+              const params: unknown[] = keys.map((k) => toParam(row[k]))
               const set = keys.map((k, i) => `${k} = $${i + 1}`).join(', ')
               const where = whereClause(filters, params)
               const r = await asServiceRole(

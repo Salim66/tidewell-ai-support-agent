@@ -4,6 +4,7 @@ import type { ModelMessage } from 'ai'
 import { getSupabase } from '@/lib/db/supabase'
 import { getBusinessNow } from '@/lib/clock'
 import {
+  InvalidConversationError,
   requireConversation,
   startConversation,
 } from '@/lib/customer/conversations'
@@ -41,8 +42,22 @@ export async function POST(req: NextRequest) {
     conversationId = parsed.conversationId
       ? await requireConversation(parsed.conversationId)
       : await startConversation()
-  } catch {
-    return NextResponse.json({ error: 'invalid_conversation' }, { status: 400 })
+  } catch (err) {
+    if (err instanceof InvalidConversationError) {
+      // A genuinely unknown/malformed id: the customer's fault, not ours.
+      logger.warn('chat.invalid_conversation_id')
+      return NextResponse.json(
+        { error: 'invalid_conversation' },
+        { status: 400 },
+      )
+    }
+    // Anything else — the database unreachable, the schema not exposed, a
+    // permission problem, and so on — is OUR problem, not a bad request.
+    // The real reason is logged server-side (just the error code/message,
+    // never the customer's message or any order data); the customer only
+    // ever sees a generic "try again" response, never raw database detail.
+    logger.error('chat.conversation_start_failed', err)
+    return NextResponse.json({ error: 'service_unavailable' }, { status: 503 })
   }
 
   const convRow = await db
@@ -50,7 +65,18 @@ export async function POST(req: NextRequest) {
     .select('status, message_count')
     .eq('id', conversationId)
     .maybeSingle()
-  if (convRow.error || !convRow.data) {
+  if (convRow.error) {
+    logger.error(
+      'chat.conversation_lookup_failed',
+      new Error(convRow.error.message || convRow.error.code || 'unknown'),
+    )
+    return NextResponse.json({ error: 'service_unavailable' }, { status: 503 })
+  }
+  if (!convRow.data) {
+    // The id was valid a moment ago (requireConversation/startConversation
+    // just succeeded) but the row is gone now — exceedingly unlikely, but
+    // kept distinct from an infra error rather than reusing that branch.
+    logger.warn('chat.conversation_vanished')
     return NextResponse.json(
       { error: 'conversation_not_found' },
       { status: 404 },
@@ -111,14 +137,12 @@ export async function POST(req: NextRequest) {
     content: string,
     toolCalls: unknown[] = [],
   ) => {
-    await db
-      .from('messages')
-      .insert({
-        conversation_id: conversationId,
-        role,
-        content,
-        tool_calls: toolCalls,
-      })
+    await db.from('messages').insert({
+      conversation_id: conversationId,
+      role,
+      content,
+      tool_calls: toolCalls,
+    })
   }
   try {
     await insertAndCount('user', parsed.message)
