@@ -1,0 +1,201 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
+import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto'
+
+/**
+ * TEST ONLY. A minimal stand-in for the Supabase client that runs every
+ * call against an in-memory PGlite database with the real migration 0001
+ * and proposals 0002, 0002a, 0003, 0004 applied, and the Supabase-like
+ * roles. Each call runs in its own transaction as
+ * authenticator -> service_role, like PostgREST, so privileges and
+ * SECURITY DEFINER functions behave as they would in production.
+ *
+ * It implements only what the application uses:
+ *   rpc(fn, args) [.single()]
+ *   from(table).select(cols).eq(col, value).maybeSingle()
+ *   from(table).insert(row).select(cols).single()
+ */
+
+const root = join(__dirname, '..', '..')
+const read = (p: string) => readFileSync(join(root, p), 'utf8')
+const BACKSLASH = String.fromCharCode(92)
+const stripPsql = (sql: string) =>
+  sql
+    .split('\n')
+    .filter((l) => !l.trimStart().startsWith(BACKSLASH))
+    .join('\n')
+
+export const TEST_STAFF_PASSWORD = 'test-only office password'
+
+const SEQUENCE = [
+  'supabase/migrations/0001_init.sql',
+  'supabase/proposals/0002_capacity_verification_booking_status.sql',
+  'supabase/proposals/0002a_harden_booking_writes.sql',
+  'supabase/proposals/0003_privilege_based_booking_security.sql',
+  'supabase/proposals/0004_harden_staff_sessions_and_security_logs.sql',
+]
+
+export interface PgError {
+  code: string
+  message: string
+}
+type Result<T = unknown> = { data: T | null; error: PgError | null }
+
+export interface CallLog {
+  kind: 'rpc' | 'from'
+  name: string
+}
+
+function toError(err: unknown): PgError {
+  const e = err as { code?: string; message?: string }
+  return { code: e.code ?? 'XX000', message: e.message ?? String(err) }
+}
+
+export async function createTestDatabase() {
+  const db = new PGlite({ extensions: { pgcrypto } })
+  await db.exec(stripPsql(read('supabase/tests/setup-roles-supabase.sql')))
+  await db.exec(SEQUENCE.map(read).join('\n'))
+  await db.query(
+    `select tidewell.set_staff_password_hash(
+       extensions.crypt($1, extensions.gen_salt('bf', 4)))`,
+    [TEST_STAFF_PASSWORD],
+  )
+
+  const calls: CallLog[] = []
+  let failing = false
+
+  /** Runs one statement as the API role, in its own transaction. */
+  async function asServiceRole(
+    sql: string,
+    params: unknown[],
+  ): Promise<Result<Record<string, unknown>[]>> {
+    if (failing)
+      return {
+        data: null,
+        error: { code: '08006', message: 'connection failure' },
+      }
+    try {
+      const rows = await db.transaction(async (tx) => {
+        await tx.exec(
+          'set local role authenticator; set local role service_role;',
+        )
+        return (await tx.query<Record<string, unknown>>(sql, params)).rows
+      })
+      return { data: rows, error: null }
+    } catch (err) {
+      return { data: null, error: toError(err) }
+    }
+  }
+
+  function rpc(fn: string, args: Record<string, unknown> = {}) {
+    calls.push({ kind: 'rpc', name: fn })
+    if (!/^[a-z_]+$/.test(fn)) throw new Error('bad function name')
+    const names = Object.keys(args)
+    const sql = `select * from tidewell.${fn}(${names
+      .map((n, i) => `${n} => $${i + 1}`)
+      .join(', ')})`
+    const run = async (): Promise<Result> => {
+      const r = await asServiceRole(
+        sql,
+        names.map((n) => args[n]),
+      )
+      if (r.error || !r.data) return r
+      // Scalar functions come back as one row with one column named after
+      // the function; return the bare value, like PostgREST.
+      const first = r.data[0]
+      if (
+        r.data.length === 1 &&
+        first &&
+        Object.keys(first).length === 1 &&
+        fn in first
+      ) {
+        return { data: first[fn], error: null }
+      }
+      return { data: r.data, error: null }
+    }
+    const promise = run()
+    return {
+      then: promise.then.bind(promise),
+      single: async (): Promise<Result> => {
+        const r = await promise
+        if (r.error) return r
+        const rows = Array.isArray(r.data) ? r.data : [r.data]
+        if (rows.length !== 1) {
+          return {
+            data: null,
+            error: { code: 'PGRST116', message: 'expected one row' },
+          }
+        }
+        return { data: rows[0], error: null }
+      },
+    }
+  }
+
+  function from(table: string) {
+    calls.push({ kind: 'from', name: table })
+    if (!/^[a-z_]+$/.test(table)) throw new Error('bad table name')
+    return {
+      select(cols: string) {
+        const filters: [string, unknown][] = []
+        const builder = {
+          eq(col: string, value: unknown) {
+            filters.push([col, value])
+            return builder
+          },
+          async maybeSingle(): Promise<Result> {
+            const where = filters
+              .map(([c], i) => `${c} = $${i + 1}`)
+              .join(' and ')
+            const r = await asServiceRole(
+              `select ${cols} from tidewell.${table}${where ? ` where ${where}` : ''} limit 2`,
+              filters.map(([, v]) => v),
+            )
+            if (r.error || !r.data) return r
+            return { data: r.data[0] ?? null, error: null }
+          },
+        }
+        return builder
+      },
+      insert(row: Record<string, unknown>) {
+        return {
+          select(cols: string) {
+            return {
+              async single(): Promise<Result> {
+                const keys = Object.keys(row)
+                const sql = keys.length
+                  ? `insert into tidewell.${table} (${keys.join(', ')}) values (${keys
+                      .map((_, i) => `$${i + 1}`)
+                      .join(', ')}) returning ${cols}`
+                  : `insert into tidewell.${table} default values returning ${cols}`
+                const r = await asServiceRole(
+                  sql,
+                  keys.map((k) => row[k]),
+                )
+                if (r.error || !r.data) return r
+                return { data: r.data[0] ?? null, error: null }
+              },
+            }
+          },
+        }
+      },
+    }
+  }
+
+  return {
+    db,
+    client: { rpc, from },
+    calls,
+    /** Simulate the database being unreachable. */
+    setFailing(on: boolean) {
+      failing = on
+    },
+    /** Owner-level SQL for test setup only (e.g. syncing orders). */
+    asOwner: <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ) => db.query<T>(sql, params),
+  }
+}
+
+export type TestDatabase = Awaited<ReturnType<typeof createTestDatabase>>

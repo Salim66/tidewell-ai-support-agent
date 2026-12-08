@@ -41,6 +41,15 @@ tidewell-appliance-repair/
 │  └─ knowledge/knowledge.md committed: curated customer-safe knowledge, each section cites its source doc
 ├─ supabase/
 │  ├─ migrations/0001_init.sql  `tidewell` schema: tables, enums, RLS, grants, functions
+│  ├─ proposals/0002_…sql    PROPOSED, not applied: window-level capacity lock + fingerprint,
+│  │                         'requested' booking status, server-side verification attempts
+│  ├─ proposals/0002a_…sql   PROPOSED amendment: full-detail fingerprint, READ COMMITTED guard,
+│  │                         guarded booking writes (custom-setting guard: SPOOFABLE, see 0003)
+│  ├─ proposals/0003_…sql    PROPOSED: privilege boundary (no booking DML for service_role),
+│  │                         SECURITY DEFINER create/confirm/cancel, setting-free trigger
+│  ├─ proposals/0004_…sql    PROPOSED: staff sessions, credentials and all security counters
+│  │                         behind the boundary; DB-side login, verification, cancellation
+│  │                         limits; orders writable only by a separate sync role
 │  └─ tests/                 SQL checks; run in PGlite or a disposable Postgres, never in Supabase
 ├─ scripts/
 │  ├─ check-db.ts            read-only Supabase smoke test (`npm run db:check`)
@@ -73,16 +82,18 @@ tidewell-appliance-repair/
    │  ├─ logger.ts           tiny structured logger
    │  ├─ clock.ts            business "now" from env (BUSINESS_TIMEZONE, TIDEWELL_TODAY)
    │  ├─ auth/               staff sessions, login throttling, trusted client IP
-   │  ├─ domain/             PURE functions, no I/O, unit-tested
-   │  │  ├─ clock.ts         pure date maths; "today" fixed to 2026-12-01 via env
-   │  │  ├─ calendar.ts      visit windows, Sundays, Saturday evening, holidays, same-day cutoff
-   │  │  ├─ service-area.ts  neighbourhood → zone A/B / not served
-   │  │  ├─ appliances.ts    allowed appliances, gas and brand exclusions
+   │  ├─ domain/             PURE functions, no I/O, unit-tested (Milestone 3)
+   │  │  ├─ clock.ts         pure date maths; business "now" passed in
+   │  │  ├─ calendar.ts      visit windows, Sundays, Saturday evening, named closures, 10:00 same-day cut-off
+   │  │  ├─ pricing.ts       March 2026 fees and typical ranges (test keeps knowledge.md in step)
+   │  │  ├─ service-area.ts  neighbourhood → zone A/B + travel fee, or not served
+   │  │  ├─ appliances.ts    serviced types; gas, commercial, countertop and Vellmar/Osterby refused; asks when unsure
    │  │  ├─ technicians.ts   roster: zones, appliances, working days (NO phone numbers)
-   │  │  ├─ availability.ts  free windows from roster × existing jobs × 2-per-window cap
-   │  │  ├─ booking.ts       validate a booking request → ok | list of reasons
-   │  │  ├─ verification.ts  order id + phone last 4 (or email if no phone)
-   │  │  ├─ order-view.ts    customer-safe projection of an order (awaiting parts → no date)
+   │  │  ├─ availability.ts  2 jobs per technician per window; unassigned jobs still use capacity
+   │  │  ├─ booking.ts       validate a booking request → eligible booking | list of problems
+   │  │  ├─ verification.ts  order ID + phone last 4 (email if no phone); uniform failure; attempt limit
+   │  │  ├─ order-view.ts    whitelist of what a verified customer may see (awaiting parts → no date)
+   │  │  ├─ warranty.ts      90-day labour / 12-month parts dates
    │  │  └─ orders-clean.ts  cleaning rules: parsing, duplicates, data issues (review/info)
    │  ├─ agent/
    │  │  ├─ system-prompt.ts rules + knowledge.md
@@ -128,6 +139,109 @@ Unit tests sit next to the code (`*.test.ts`).
   - "Today" is pinned to 2026-12-01 by `TIDEWELL_TODAY` and is applied regardless of the timezone.
 - **Dedicated schema.** All tables, types and functions live in the `tidewell` schema, so nothing in the shared project's `public` schema changes. One dashboard step is needed: add `tidewell` to the Data API's exposed schemas. Migration tests for a disposable database are in `supabase/tests/`.
 - **Next 16.** `proxy.ts`, async `cookies()`/`headers()`, `useActionState` server actions, ESLint flat config through the ESLint CLI (`next lint` was removed), Turbopack build.
+
+## 3c. Database security status (proposals 0002 → 0002a → 0003 → 0004)
+
+### Proposed controls
+All of these are in `supabase/proposals/`, and none is applied.
+
+- **Privilege boundary.** `service_role`, `PUBLIC`, `anon` and `authenticated` cannot write:
+  - `bookings`
+  - `staff_sessions` (or read it)
+  - `staff_credentials` (or read it)
+  - `staff_login_attempts`
+  - `verification_attempts`
+  - `cancellation_attempts` (or read it)
+  - `orders`
+  - `order_internal_notes`
+
+  These change only inside SECURITY DEFINER functions owned by the schema owner, with `search_path = ''`, explicit EXECUTE grants and none for PUBLIC.
+- **Functions callable by `service_role`:**
+
+  | Area | Functions |
+  | --- | --- |
+  | Staff login | `staff_login` (bcrypt check, then the limits, then a new session), `staff_session_check`, `staff_logout` (revokes) |
+  | Customers | `verify_order_access`, `cancel_booking_customer` |
+  | Staff booking actions | `confirm_booking`, `cancel_booking_staff` |
+  | Bookings and housekeeping | `create_booking_atomic`, `window_jobs_fingerprint`, `purge_security_logs` |
+
+- **Only the owner** can call `set_staff_password_hash`, which also revokes every session. Only `tidewell_order_sync` can call `sync_orders`.
+- **Limits live in the database:**
+  - Staff login: 5 failures per client and 50 overall per 15 minutes.
+  - Identity verification: 3 per conversation, 5 per order key per 24 hours, 10 per client per hour.
+  - Customer cancellation: 3 per conversation, 5 per booking reference per 24 hours, 10 per client per hour.
+
+  Attempts are recorded before evaluation, under advisory locks. These functions return a status instead of raising, so a failed attempt is never rolled back. Nothing callable can mark a failure as a success, delete it, or reset it: `purge_security_logs` only removes rows older than every window.
+- **Booking rules (from 0002 and 0003):** capacity, window lock with fingerprint, "requested" status, the trigger rules, and READ COMMITTED isolation.
+- **Orders:**
+
+  | Writer | Access |
+  | --- | --- |
+  | Trusted sync | `sync_orders` through the `tidewell_order_sync` role, which locks every affected visit window |
+  | Customer-facing app | read-only |
+  | AI agent | none |
+
+### Proven in PGlite
+Run with `npm run test:migration`: one transaction at a time, with Supabase-like roles. 0003 passes 10/10 and 0004 passes 13/13, and negative controls show the key checks fail without each proposal. Specifically:
+
+- **No route around the boundary:** no direct write for any API role, whether direct, inherited, per column, or through PUBLIC.
+- **No minting or editing sessions:** a session can't be created, revoked, read or edited directly, and the setting spoof is gone.
+- **Login:** only the right password creates a session. Fabricated, revoked and expired tokens, and old tokens after a password change, never authorise anything.
+- **Limits hold:** the login, verification and cancellation limits can't be reset by new conversations, new clients or direct writes. Real and non-existent orders or references get identical answers.
+- **Housekeeping:** purging keeps every row still inside a limit window.
+- **Orders:** writes through `sync_orders` change the booking fingerprint, and the sync role itself cannot write orders directly.
+
+### Tested on real PostgreSQL
+Nothing yet. `supabase/tests/run-real-postgres.sh` covers the 0001→0004 sequence plus parallel tests: stale and fresh fingerprints, 30 verifications, 20 logins, 8 confirmations, 8 cancellations, and a revoked token. Only its refusal guards have run.
+
+### Depends on application code
+- The app must switch to the new functions before 0004 is applied. Today `src/lib/auth` writes `staff_sessions` and `staff_login_attempts` directly, and that will be refused.
+- The client key must come only from `verificationClientKey(headers)`. Conversation IDs must be issued by the server.
+- Order data shown to a customer must be read only after `verify_order_access` returns that order ID. `service_role` can still SELECT orders.
+- The domain rules decide technician eligibility before calling `create_booking_atomic`.
+- Conversations, messages and handoffs remain writable by `service_role`.
+
+### Unverified on Supabase
+- the role memberships, and ownership of the `tidewell` schema;
+- pgcrypto in the `extensions` schema;
+- whether CREATE ROLE `tidewell_order_sync` is allowed;
+- SECURITY DEFINER behaviour, and Supabase's security linter;
+- the Data API with `tidewell` exposed;
+- whether the CLI accepts the filenames;
+- the log settings (below).
+
+### Residual risks
+- **Raw staff tokens and the office password are function arguments** (`staff_login`, `staff_session_check`, `staff_logout`, `confirm_booking`, `cancel_booking_staff`).
+  - The functions never put them in error messages, and the app logs only event names and error codes.
+  - But Postgres can log statement parameters, for example under `log_statement = 'all'`, or for slow statements when `log_min_duration_statement` is set. PostgREST sends the RPC body as a parameter.
+  - **Not verified on Supabase.** Before go-live, check `log_statement`, `log_min_duration_statement`, `log_parameter_max_length` and the API log retention. Keep the 8-hour expiry, logout revocation, and revocation when the password changes. Use bcrypt cost 12 in production.
+- **Login lockout:** anyone can burn the 50-failures-per-15-minutes global login limit and lock Lena out for 15 minutes.
+- **Order lockout:** sequential order IDs let an attacker lock self-service for an order for up to 24 hours. The customer can still reach the office.
+- **A leaked service-role key** can still read orders and write conversations, messages and handoffs, and can call the allowed functions within their limits. It can no longer mint sessions, change bookings or reset counters.
+
+## 3d. Application ↔ database mapping (proposal 0004 integration)
+
+| Application function | Database function | Notes |
+| --- | --- | --- |
+| `attemptStaffLogin(password)` (`lib/auth/session.ts`) | `staff_login(p_password, p_client_key)` | Client key from `clientKeyFor('staff-login', headers)`. On `ok`, the raw token goes only into the cookie (HttpOnly, SameSite=Strict, Secure in production, `__Host-` prefix in production), which expires when the database says the session does. |
+| `getStaffSession()` / `requireStaff()` | `staff_session_check(p_token)` | Any error → no session (fail closed). A malformed cookie never reaches the database. |
+| `destroyStaffSession()` | `staff_logout(p_token)` | Revokes first; the cookie is cleared only if the revoke succeeds. |
+| (after login, best effort) | `purge_security_logs()` | Removes only rows outside every limit window. |
+| `verifyAndViewOrder(input, ctx)` (`lib/customer/access.ts`) | `verify_order_access(...)`, then SELECT on `orders` | Orders are read only for the order ID the database verified, and only the columns the customer view needs. |
+| `cancelBookingAsCustomer(input, ctx)` (`lib/customer/cancellation.ts`) | `cancel_booking_customer(...)` | The database owns the limits. One message covers both an unknown reference and wrong digits. |
+| `confirmBookingAsStaff` / `cancelBookingAsStaff` (`lib/staff/bookings.ts`) | `confirm_booking` / `cancel_booking_staff` | The app checks the staff session, then passes the cookie token; the database checks it again. |
+| `startConversation` / `requireConversation` (`lib/customer/conversations.ts`) | `conversations` table | Conversation IDs are issued by the server and must exist before they are used. |
+
+`STAFF_PASSWORD` is gone. The owner sets the office password once with `select tidewell.set_staff_password_hash('<bcrypt hash>')` in the SQL editor; the hash is computed offline, with cost 12 in production.
+
+### Order synchronisation boundary
+- **The only writer** is `tidewell.sync_orders(jsonb)`, executable only by the NOLOGIN role `tidewell_order_sync` (created by 0004). `service_role`, the Data API and the AI agent cannot write orders.
+- **Setting up the import login.** The owner does this once in the SQL editor, choosing the password themself; it never goes in the repository:
+
+  `create role tidewell_sync_import login inherit password '<chosen by the owner>' in role tidewell_order_sync;`
+- **Connecting.** The import connects directly to Postgres as that role, through `TIDEWELL_SYNC_DATABASE_URL` (with `sslmode=require`). That variable is set only in the shell or CI job that runs the import, never in Vercel, never `NEXT_PUBLIC_`. Through Supabase's pooler, the user name is `tidewell_sync_import.<project-ref>` (not verified).
+- **The import script** (`scripts/seed-orders.ts`, not written yet, which needs the `pg` package) will read `data/clean/`, map it to the `sync_orders` JSON, call `select tidewell.sync_orders($1::jsonb)`, and refuse to run with the service-role key or as `postgres`.
+- **A guard test** fails if any code writes orders directly or calls `sync_orders` through the Supabase client.
 
 ## 4. Dependencies
 

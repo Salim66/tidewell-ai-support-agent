@@ -2,7 +2,6 @@
 
 import { redirect } from 'next/navigation'
 import { attemptStaffLogin, destroyStaffSession } from '@/lib/auth/session'
-import { getAuthEnv } from '@/lib/env'
 import { logger } from '@/lib/logger'
 
 export type LoginState = { error?: string } | undefined
@@ -28,7 +27,7 @@ export async function loginAction(
 
   let result
   try {
-    result = await attemptStaffLogin(password, getAuthEnv().STAFF_PASSWORD)
+    result = await attemptStaffLogin(password)
   } catch (err) {
     logger.error('staff_login.error', err)
     return { error: MESSAGES.unavailable }

@@ -76,6 +76,84 @@ Each case has scripted customer turns plus checks on tool calls (deterministic) 
 19. Refund request → stretch rules ($150 limit, 14 days) or handoff if stretch is cut.
 20. Question not in docs → says so, hands off.
 
+## Implementation decisions (not client policy)
+
+These are engineering choices made to fill gaps. None of them is a Tidewell rule, and the office or client can change any of them.
+
+- **Technician suggestion.** When several technicians can take a visit, the code suggests the one with the most free slots in that window, then the first in roster order. It is a suggestion stored on the booking, and the office can reassign it.
+  - Reassigning is possible at the data level now: the `bookings.technician` column, updated by the server.
+  - The staff UI for it arrives in Milestone 6. It must reassign through a database function that applies the same 2-per-window limit, because a direct update would skip it.
+  - With proposed migration 0002, any reassignment changes the window fingerprint, so a booking calculated on the old assignment is refused and recalculated.
+- **Unassigned jobs use capacity.** An open order with no technician (e.g. TW-1069) takes a slot from an eligible technician, so the code offers fewer windows rather than overbooking.
+- **Identity attempt limits.** These are a security control: 3 failures per conversation, 5 per order ID in 24 hours, 10 per client in 1 hour.
+  - They are counted server-side and keyed by what the customer typed, whether or not the order exists.
+  - A locked-out customer is offered the office.
+- **Stored bookings are "requested".** Proposed migration 0002 does this because booking authority is unresolved. Nothing calls a booking "confirmed" until the client decides.
+
+### Requirements carried into Milestones 4 to 6 (from the Milestone 3 review)
+
+- **Booking writes** go only through `create_booking_atomic`, `confirm_booking` and `cancel_booking` (proposal 0003; `service_role` has no direct write privilege). `create_booking_atomic` is used in this order:
+  1. read `window_jobs_fingerprint`;
+  2. read the window's jobs;
+  3. run the domain rules;
+  4. call with that fingerprint;
+  5. on `capacity_changed`, recalculate and retry at most 3 times, then offer other windows.
+
+  Transactions must be READ COMMITTED.
+- **A stored booking is "requested".** Only `confirm_booking(id, staff cookie token)` confirms it, and only from a staff request. The agent never receives a staff token. Customer cancellation uses the phone last 4 after the app has verified the customer, and the app must limit those attempts.
+- **No in-place reassignment** (blocked by privilege and trigger). Milestone 6 adds a SECURITY DEFINER reassignment function with the window lock, fingerprint and 2-per-window limit, plus a deliberate change to `bookings_guard`.
+- **Verification**
+  - The client key comes only from `verificationClientKey(headers)`.
+  - Conversation IDs are issued by the server and must exist before they are used.
+  - The per-conversation limit is a courtesy. The per-order and per-client limits are the real protection.
+- **Denial-of-service risk (accepted, documented).** Order IDs are sequential and easy to guess.
+  - An attacker can use up an order's 5 attempts per 24 hours and block that customer's self-service check.
+  - From one IP that takes about 35 hours for all 70 orders; rotating real IPs is faster.
+  - The customer is still offered the office, and the lock reveals nothing about whether the order exists.
+  - Options for the client: a shorter lock window, a progressive delay, a staff view of locks, or a human-verification step.
+
+### Database security: status and residual risk
+
+See ARCHITECTURE.md §3c for the full list.
+
+- **Proven in PGlite:**
+  - 0003 closes the setting-spoof bypass.
+  - 0004 closes session minting by `service_role` and counter resets.
+  - 0004 moves login, verification and customer cancellation, with their limits, into the database.
+- **Not yet verified:**
+  - Real PostgreSQL: the runner is ready but has not been run.
+  - Supabase: not verified.
+- **Application integration for 0004: done in code, tested locally against the real SQL in PGlite** (ARCHITECTURE.md §3d):
+  - Staff auth uses `staff_login`, `staff_session_check` and `staff_logout`; `STAFF_PASSWORD` is gone.
+  - Customer verification uses `verify_order_access`.
+  - Customer cancellation uses `cancel_booking_customer`.
+  - Staff confirm and cancel use `confirm_booking` and `cancel_booking_staff`.
+  - Conversation IDs are issued by the server and checked.
+  - The order-sync setup is documented; its script is not written yet.
+- **Not yet done against Supabase:**
+  - applying 0002 to 0004;
+  - setting the office password hash;
+  - creating the import login role;
+  - one real login and logout;
+  - one real verification;
+  - `run-real-postgres.sh`.
+- **Residual risks:**
+  - Raw staff tokens and the password are RPC arguments, so they could appear in Postgres or API logs (unverified).
+  - The login and order lockouts can be abused to deny service.
+  - `service_role` can still read orders and write conversations, messages and handoffs.
+
+**Final migration names** (Supabase CLI: `<timestamp>_<name>.sql`, 14-digit UTC timestamps; apply in this order):
+
+| Now | Proposed final name |
+| --- | --- |
+| `migrations/0001_init.sql` | `20261201000100_init.sql` |
+| `proposals/0002_…` | `20261201000200_capacity_verification_booking_status.sql` |
+| `proposals/0002a_…` | `20261201000300_harden_booking_writes.sql` |
+| `proposals/0003_…` | `20261201000400_privilege_based_booking_security.sql` |
+| `proposals/0004_…` | `20261201000500_harden_staff_sessions_and_security_logs.sql` |
+
+Keep the timestamps the same length. If `0001` was already pushed under version `0001`, keep that name and add the rest as timestamps, or use `supabase migration repair`. Nothing has been renamed yet.
+
 ## Open questions for the client
 
 Unresolved. No assumption is built into the code or the knowledge base for these.

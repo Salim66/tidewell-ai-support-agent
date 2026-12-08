@@ -1,89 +1,44 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { STAFF_SESSION_TTL_MS } from './constants'
-import { sha256 } from './crypto'
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import {
+  createTestDatabase,
+  TEST_STAFF_PASSWORD,
+  type TestDatabase,
+} from '@/test/pglite-supabase'
 
 /*
- * Exercises the real session logic with the database replaced by an
- * in-memory store that follows the same contract as store.ts and the SQL
- * function begin_login_attempt (count prior failures, then record).
+ * Staff auth against the REAL SQL of proposal 0004, in an in-memory PGlite
+ * database, called as authenticator -> service_role like PostgREST.
  */
 
-// ---------------------------------------------------------------- fakes
-const jar = new Map<
-  string,
-  { value: string; options?: Record<string, unknown> }
->()
-let requestHeaders = new Headers()
+const h = vi.hoisted(() => ({
+  db: null as unknown as TestDatabase,
+  jar: new Map<string, { value: string; options?: Record<string, unknown> }>(),
+  headers: new Headers(),
+}))
 
+vi.mock('@/lib/db/supabase', () => ({ getSupabase: () => h.db.client }))
 vi.mock('next/headers', () => ({
   cookies: async () => ({
     get: (name: string) =>
-      jar.has(name) ? { name, value: jar.get(name)!.value } : undefined,
+      h.jar.has(name) ? { name, value: h.jar.get(name)!.value } : undefined,
     set: (name: string, value: string, options?: Record<string, unknown>) =>
-      jar.set(name, { value, options }),
-    delete: (name: string) => jar.delete(name),
+      h.jar.set(name, { value, options }),
+    delete: (name: string) => h.jar.delete(name),
   }),
-  headers: async () => requestHeaders,
+  headers: async () => h.headers,
 }))
-
 class RedirectError extends Error {}
 vi.mock('next/navigation', () => ({
   redirect: (url: string) => {
     throw new RedirectError(url)
-  },
-}))
-
-const db = {
-  sessions: new Map<string, { id: string; expiresAt: Date }>(),
-  attempts: [] as {
-    id: number
-    ipHash: string
-    succeeded: boolean
-    at: number
-  }[],
-  failNextDelete: false,
-  failLookups: false,
-}
-
-vi.mock('./store', () => ({
-  authStore: {
-    // Like the real query, but deliberately WITHOUT the expiry filter, so
-    // the test proves session.ts re-checks expiry itself.
-    findSession: async (hash: string) => {
-      if (db.failLookups) throw new Error('db down')
-      return db.sessions.get(hash) ?? null
-    },
-    insertSession: async (hash: string, expiresAt: Date) => {
-      db.sessions.set(hash, { id: `s${db.sessions.size + 1}`, expiresAt })
-    },
-    deleteSession: async (hash: string) => {
-      if (db.failNextDelete) {
-        db.failNextDelete = false
-        throw new Error('delete failed')
-      }
-      db.sessions.delete(hash)
-    },
-    beginLoginAttempt: async (ipHash: string, windowSeconds: number) => {
-      const since = Date.now() - windowSeconds * 1000
-      const failures = db.attempts.filter((a) => !a.succeeded && a.at >= since)
-      const attempt = {
-        id: db.attempts.length + 1,
-        ipHash,
-        succeeded: false,
-        at: Date.now(),
-      }
-      db.attempts.push(attempt)
-      return {
-        attemptId: attempt.id,
-        ipFailures: failures.filter((a) => a.ipHash === ipHash).length,
-        globalFailures: failures.length,
-      }
-    },
-    markLoginSucceeded: async (id: number) => {
-      const a = db.attempts.find((x) => x.id === id)
-      if (a) a.succeeded = true
-    },
-    purgeExpired: async () => {},
   },
 }))
 
@@ -93,157 +48,199 @@ const {
   getStaffSession,
   requireStaff,
 } = await import('./session')
-const { STAFF_COOKIE } = await import('./constants')
+const { STAFF_COOKIE, STAFF_SESSION_TTL_MS, STAFF_TOKEN_SHAPE } =
+  await import('./constants')
 
-const PASSWORD = 'correct horse battery staple'
+beforeAll(async () => {
+  h.db = await createTestDatabase()
+}, 60_000)
 
-beforeEach(() => {
-  jar.clear()
-  db.sessions.clear()
-  db.attempts.length = 0
-  db.failNextDelete = false
-  db.failLookups = false
-  requestHeaders = new Headers()
-  vi.useFakeTimers()
-  vi.setSystemTime(new Date('2026-12-01T09:00:00Z'))
-  vi.unstubAllEnvs()
+beforeEach(async () => {
+  h.jar.clear()
+  h.headers = new Headers()
+  h.db.setFailing(false)
+  // TEST-ONLY owner cleanup so login limits from one test do not leak.
+  await h.db.asOwner('delete from tidewell.staff_login_attempts')
 })
-afterEach(() => {
-  vi.useRealTimers()
-  vi.unstubAllEnvs()
-})
+afterEach(() => vi.unstubAllEnvs())
 
-async function loginOk() {
-  const result = await attemptStaffLogin(PASSWORD, PASSWORD)
-  expect(result).toEqual({ ok: true })
-  return jar.get(STAFF_COOKIE)!.value
+async function loginOk(): Promise<string> {
+  expect(await attemptStaffLogin(TEST_STAFF_PASSWORD)).toEqual({ ok: true })
+  return h.jar.get(STAFF_COOKIE)!.value
 }
 
-// ---------------------------------------------------------------- tests
-describe('session validation', () => {
-  it('rejects requests with no cookie or a malformed token', async () => {
-    expect(await getStaffSession()).toBeNull()
-    jar.set(STAFF_COOKIE, { value: "' or 1=1 --" })
-    expect(await getStaffSession()).toBeNull()
-  })
-
-  it('accepts a live session and stores only the token hash', async () => {
+describe('staff login (staff_login)', () => {
+  it('creates a session and a secure cookie with the database expiry', async () => {
+    const before = Date.now()
     const token = await loginOk()
-    expect(db.sessions.has(token)).toBe(false)
-    expect(db.sessions.has(sha256(token))).toBe(true)
-    expect(await getStaffSession()).not.toBeNull()
-  })
-
-  it('sets a HttpOnly, SameSite=Strict cookie that expires with the session', async () => {
-    await loginOk()
-    const { options } = jar.get(STAFF_COOKIE)!
+    expect(token).toMatch(STAFF_TOKEN_SHAPE)
+    const { options } = h.jar.get(STAFF_COOKIE)!
     expect(options).toMatchObject({
       httpOnly: true,
       sameSite: 'strict',
       path: '/',
+      secure: false,
     })
-    expect((options!.expires as Date).getTime()).toBe(
-      Date.now() + STAFF_SESSION_TTL_MS,
-    )
-  })
-
-  it('rejects an expired session even if the database returns the row', async () => {
-    await loginOk()
-    vi.setSystemTime(Date.now() + STAFF_SESSION_TTL_MS + 1)
-    expect(await getStaffSession()).toBeNull()
-    await expect(requireStaff()).rejects.toThrow('/staff/login')
-  })
-
-  it('accepts a session one millisecond before expiry', async () => {
-    await loginOk()
-    vi.setSystemTime(Date.now() + STAFF_SESSION_TTL_MS - 1)
+    const expires = (options!.expires as Date).getTime()
+    expect(expires).toBeGreaterThan(before + STAFF_SESSION_TTL_MS - 60_000)
+    expect(expires).toBeLessThan(Date.now() + STAFF_SESSION_TTL_MS + 60_000)
     expect(await getStaffSession()).not.toBeNull()
   })
 
-  it('rejects a revoked session (row deleted) even with the original cookie', async () => {
-    const token = await loginOk()
-    db.sessions.delete(sha256(token))
+  it('marks the cookie Secure in production', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    await attemptStaffLogin(TEST_STAFF_PASSWORD)
+    const [entry] = [...h.jar.values()]
+    expect(entry!.options).toMatchObject({
+      secure: true,
+      httpOnly: true,
+      sameSite: 'strict',
+    })
+  })
+
+  it('a wrong password creates no session and no cookie, but is counted', async () => {
+    expect(await attemptStaffLogin('not the password')).toEqual({
+      ok: false,
+      reason: 'invalid',
+    })
+    expect(h.jar.size).toBe(0)
+    const n = await h.db.asOwner<{ n: number }>(
+      'select count(*)::int as n from tidewell.staff_login_attempts where not succeeded',
+    )
+    expect(n.rows[0]!.n).toBe(1)
+  })
+
+  it('throttles after 5 failures, even with the right password', async () => {
+    for (let i = 0; i < 5; i++) await attemptStaffLogin('wrong')
+    expect(await attemptStaffLogin(TEST_STAFF_PASSWORD)).toEqual({
+      ok: false,
+      reason: 'throttled',
+    })
+    expect(h.jar.size).toBe(0)
+  })
+
+  it('spoofed forwarding headers do not give a fresh allowance off Vercel', async () => {
+    for (let i = 0; i < 5; i++) {
+      h.headers = new Headers({
+        'x-forwarded-for': `10.0.0.${i}`,
+        'x-real-ip': `10.1.0.${i}`,
+      })
+      await attemptStaffLogin('wrong')
+    }
+    h.headers = new Headers({ 'x-forwarded-for': '203.0.113.7' })
+    expect(await attemptStaffLogin(TEST_STAFF_PASSWORD)).toMatchObject({
+      reason: 'throttled',
+    })
+  })
+})
+
+describe('session checks (staff_session_check)', () => {
+  it('rejects a missing or malformed cookie without asking the database', async () => {
+    const callsBefore = h.db.calls.length
+    expect(await getStaffSession()).toBeNull()
+    h.jar.set(STAFF_COOKIE, { value: "' or 1=1 --" })
+    expect(await getStaffSession()).toBeNull()
+    expect(h.db.calls.length).toBe(callsBefore)
+  })
+
+  it('rejects a fabricated token of the right shape', async () => {
+    h.jar.set(STAFF_COOKIE, { value: 'A'.repeat(43) })
+    expect(await getStaffSession()).toBeNull()
+    await expect(requireStaff()).rejects.toBeInstanceOf(RedirectError)
+  })
+
+  it('rejects an expired session', async () => {
+    const token = 'E'.repeat(43)
+    await h.db.asOwner(
+      `insert into tidewell.staff_sessions (token_hash, created_at, expires_at)
+       values (tidewell.token_hash($1), now() - interval '9 hours', now() - interval '1 hour')`,
+      [token],
+    )
+    h.jar.set(STAFF_COOKIE, { value: token })
     expect(await getStaffSession()).toBeNull()
   })
 
   it('fails closed when the database is unavailable', async () => {
     await loginOk()
-    db.failLookups = true
+    h.db.setFailing(true)
     expect(await getStaffSession()).toBeNull()
     await expect(requireStaff()).rejects.toBeInstanceOf(RedirectError)
+    await expect(attemptStaffLogin(TEST_STAFF_PASSWORD)).rejects.toThrow(
+      'staff_login failed',
+    )
   })
 })
 
-describe('logout', () => {
-  it('deletes the database session and the cookie; the old token is dead', async () => {
+describe('logout (staff_logout)', () => {
+  it('revokes in the database, clears the cookie, and the old token is dead', async () => {
     const token = await loginOk()
     await destroyStaffSession()
-    expect(db.sessions.size).toBe(0)
-    expect(jar.has(STAFF_COOKIE)).toBe(false)
-
-    // Replaying the captured token after logout does not authorise.
-    jar.set(STAFF_COOKIE, { value: token })
+    expect(h.jar.has(STAFF_COOKIE)).toBe(false)
+    h.jar.set(STAFF_COOKIE, { value: token })
     expect(await getStaffSession()).toBeNull()
+    const row = await h.db.asOwner<{ revoked: boolean }>(
+      'select revoked_at is not null as revoked from tidewell.staff_sessions where token_hash = tidewell.token_hash($1)',
+      [token],
+    )
+    expect(row.rows[0]!.revoked).toBe(true)
   })
 
   it('keeps the cookie and reports failure if the revoke fails', async () => {
-    await loginOk()
-    db.failNextDelete = true
-    await expect(destroyStaffSession()).rejects.toThrow('delete failed')
-    expect(jar.has(STAFF_COOKIE)).toBe(true)
-    expect(db.sessions.size).toBe(1)
+    const token = await loginOk()
+    h.db.setFailing(true)
+    await expect(destroyStaffSession()).rejects.toThrow('staff_logout failed')
+    expect(h.jar.get(STAFF_COOKIE)!.value).toBe(token)
+    h.db.setFailing(false)
+    expect(await getStaffSession()).not.toBeNull()
   })
 })
 
-describe('login throttling', () => {
-  it('blocks the 6th attempt after 5 failures, even with the right password', async () => {
-    for (let i = 0; i < 5; i++) {
-      expect(await attemptStaffLogin('wrong', PASSWORD)).toEqual({
-        ok: false,
-        reason: 'invalid',
-      })
+describe('no direct table access and no secrets in logs', () => {
+  it('uses only database functions for staff auth', async () => {
+    const start = h.db.calls.length
+    const token = await loginOk()
+    await getStaffSession()
+    await destroyStaffSession()
+    h.jar.set(STAFF_COOKIE, { value: token })
+    await getStaffSession()
+    const used = h.db.calls.slice(start)
+    expect(used.every((c) => c.kind === 'rpc')).toBe(true)
+    expect(new Set(used.map((c) => c.name))).toEqual(
+      new Set([
+        'staff_login',
+        'staff_session_check',
+        'staff_logout',
+        'purge_security_logs',
+      ]),
+    )
+  })
+
+  it('never logs the password or the token, on success or failure', async () => {
+    const lines: string[] = []
+    const spies = (['info', 'warn', 'error', 'log'] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation((...args) => {
+        lines.push(args.map(String).join(' '))
+      }),
+    )
+    try {
+      await attemptStaffLogin('wrong-secret-attempt')
+      const token = await loginOk()
+      h.db.setFailing(true)
+      await getStaffSession()
+      await attemptStaffLogin(TEST_STAFF_PASSWORD).catch(() => undefined)
+      await destroyStaffSession().catch(() => undefined)
+      h.db.setFailing(false)
+      const all = lines.join('\n')
+      expect(lines.length).toBeGreaterThan(0)
+      for (const secret of [
+        TEST_STAFF_PASSWORD,
+        'wrong-secret-attempt',
+        token,
+      ]) {
+        expect(all).not.toContain(secret)
+      }
+    } finally {
+      spies.forEach((s) => s.mockRestore())
     }
-    expect(await attemptStaffLogin(PASSWORD, PASSWORD)).toEqual({
-      ok: false,
-      reason: 'throttled',
-    })
-    expect(db.sessions.size).toBe(0)
-  })
-
-  it('cannot be bypassed by rotating spoofed IP headers outside Vercel', async () => {
-    for (let i = 0; i < 5; i++) {
-      requestHeaders = new Headers({
-        'x-forwarded-for': `10.0.0.${i}`,
-        'x-real-ip': `10.0.1.${i}`,
-      })
-      await attemptStaffLogin('wrong', PASSWORD)
-    }
-    requestHeaders = new Headers({ 'x-forwarded-for': '203.0.113.99' })
-    expect(await attemptStaffLogin(PASSWORD, PASSWORD)).toMatchObject({
-      reason: 'throttled',
-    })
-  })
-
-  it('on Vercel, the global cap stops attackers rotating real IPs', async () => {
-    vi.stubEnv('VERCEL', '1')
-    for (let i = 0; i < 50; i++) {
-      requestHeaders = new Headers({ 'x-real-ip': `198.51.100.${i}` })
-      await attemptStaffLogin('wrong', PASSWORD)
-    }
-    requestHeaders = new Headers({ 'x-real-ip': '192.0.2.1' })
-    expect(await attemptStaffLogin(PASSWORD, PASSWORD)).toMatchObject({
-      reason: 'throttled',
-    })
-  })
-
-  it('failures older than the 15-minute window stop counting', async () => {
-    for (let i = 0; i < 5; i++) await attemptStaffLogin('wrong', PASSWORD)
-    vi.setSystemTime(Date.now() + 15 * 60 * 1000 + 1)
-    expect(await attemptStaffLogin(PASSWORD, PASSWORD)).toEqual({ ok: true })
-  })
-
-  it('a successful login is not counted as a failure', async () => {
-    await loginOk()
-    expect(db.attempts.filter((a) => !a.succeeded)).toHaveLength(0)
   })
 })

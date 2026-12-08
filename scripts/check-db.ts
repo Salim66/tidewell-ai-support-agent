@@ -3,6 +3,9 @@
  * Confirms the service-role key works, every table in the `tidewell` schema
  * exists, and the anon role cannot read anything (if SUPABASE_ANON_KEY is
  * provided). It never writes.
+ *
+ * After proposal 0004, service_role is deliberately NOT allowed to read
+ * staff_sessions (token hashes): "permission denied" there is a pass.
  */
 import { createClient } from '@supabase/supabase-js'
 
@@ -16,6 +19,9 @@ const TABLES = [
   'staff_sessions',
   'staff_login_attempts',
 ]
+
+/** Tables service_role must not read once proposal 0004 is applied. */
+const RESTRICTED_AFTER_0004 = new Set(['staff_sessions'])
 
 async function main() {
   const url = process.env.SUPABASE_URL
@@ -36,9 +42,13 @@ async function main() {
     const { error, count } = await admin
       .from(table)
       .select('*', { count: 'exact', head: true })
-    if (error) {
+    if (error && error.code === '42501' && RESTRICTED_AFTER_0004.has(table)) {
+      console.log(
+        `ok    ${table} (not readable by service_role, as intended by 0004)`,
+      )
+    } else if (error) {
       failed++
-      console.log(`FAIL  ${table}: ${error.message}`)
+      console.log(`FAIL  ${table}: ${error.code}`)
     } else {
       console.log(`ok    ${table} (${count ?? 0} rows)`)
     }

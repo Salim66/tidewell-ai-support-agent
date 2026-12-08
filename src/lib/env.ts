@@ -14,12 +14,6 @@ const dbSchema = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(20),
 })
 
-const authSchema = z.object({
-  STAFF_PASSWORD: z
-    .string()
-    .min(12, 'STAFF_PASSWORD must be at least 12 characters'),
-})
-
 const aiSchema = z.object({
   OPENAI_API_KEY: z.string().min(20),
   OPENAI_MODEL: z.string().min(1),
@@ -60,6 +54,5 @@ function parse<T extends z.ZodType>(schema: T, name: string): z.infer<T> {
 }
 
 export const getDbEnv = () => parse(dbSchema, 'database')
-export const getAuthEnv = () => parse(authSchema, 'staff auth')
 export const getAiEnv = () => parse(aiSchema, 'OpenAI')
 export const getBusinessEnv = () => parse(businessSchema, 'business clock')

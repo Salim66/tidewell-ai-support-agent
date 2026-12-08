@@ -18,18 +18,26 @@ PGlite cannot test two things:
 
 ## Full path: real PostgreSQL (adds the concurrency tests)
 
-This needs a throwaway PostgreSQL 15+ with `psql`, for example:
+This needs a throwaway PostgreSQL 15+ server and `psql`. See `run-real-postgres.sh` below.
+
+## Proposed migrations (0002, 0002a, 0003, 0004)
+
+- **PGlite (`npm run test:migration`).**
+  - Applies the proposals on top of 0001 in memory.
+  - 0003 and 0004 are tested with `setup-roles-supabase.sql` (`authenticator` → `service_role` memberships), using `proposal-0003.test.sql` and `proposal-0004.test.sql`. pgcrypto is loaded as in Supabase.
+  - Negative controls prove the key checks fail without 0003 or without 0004.
+  - Transactions run one after another, so PGlite proves the rules, the privileges and the error codes, **not** parallel safety.
+- **Real PostgreSQL (`run-real-postgres.sh`).** It refuses to run unless `TIDEWELL_PG_DISPOSABLE=yes`, the host is local, and the server has no other databases and none of the Supabase role names already. It then:
+  - creates its own database `tidewell_selftest_<time>_<pid>` and the Supabase-like roles;
+  - applies 0001 → 0002 → 0002a → 0003 → 0004 (it needs the server's pgcrypto contrib, which the `postgres` Docker image includes);
+  - runs the 0004 suite plus parallel tests: stale and fresh fingerprints, 30 wrong verifications (exactly 5 evaluated), 20 wrong logins (exactly 5 evaluated), direct-write refusals including session minting, 8 confirmations, 8 customer cancellations, and a revoked token;
+  - drops exactly what it created, even on failure or Ctrl-C.
+
+  **It has not been executed yet**: no PostgreSQL server is available here. Only its refusal guards were exercised, and none of those connected to anything.
+- `run.sh` and `run-proposal.sh` are superseded stubs that exit with an error.
 
 ```bash
 docker run --rm -d --name tw-pg -e POSTGRES_PASSWORD=pg -p 54329:5432 postgres:17
-export PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=pg PGDATABASE=postgres
-bash supabase/tests/run.sh
+PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=pg TIDEWELL_PG_DISPOSABLE=yes bash supabase/tests/run-real-postgres.sh
 docker stop tw-pg
 ```
-
-`run.sh` does the following:
-
-1. Creates the Supabase roles (`anon`, `authenticated`, `service_role` with BYPASSRLS) and gives `public` the same default grants Supabase does.
-2. Applies `../migrations/0001_init.sql`.
-3. Runs `schema.test.sql`, which checks tables, foreign keys, constraints, indexes, RLS, grants and function behaviour.
-4. Fires 10 parallel bookings at one slot and 30 parallel login attempts. It checks that only 2 bookings succeed and that the failure counter never under-counts.
