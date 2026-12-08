@@ -276,16 +276,66 @@ async function main() {
     console.log(`  ${caught ? 'PASS' : 'FAIL'}  fails without 0004: ${name}`)
   }
 
+  // 8. PROPOSED 0005 (not applied) on 0001..0004, Supabase-like roles.
+  const stack0004 =
+    stack0003 +
+    '\n' +
+    read(
+      'supabase/proposals/0004_harden_staff_sessions_and_security_logs.sql',
+    )
+  const p5Db = await freshDatabase(
+    stack0004 +
+      '\n' +
+      read(
+        'supabase/proposals/0005_staff_replies_and_handoff_resolution.sql',
+      ),
+    supabaseRoles,
+  )
+  const p5 = await runChecks(p5Db, 'supabase/tests/proposal-0005.test.sql')
+  await p5Db.close()
+  console.log(
+    '\nProposed 0005 on 0001..0004, Supabase-like roles (NOT applied):',
+  )
+  for (const r of p5) {
+    console.log(
+      `  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.ok ? '' : `\n        ${r.error}`}`,
+    )
+  }
+  const p5ControlDb = await freshDatabase(stack0004, supabaseRoles)
+  const p5Control = await runChecks(
+    p5ControlDb,
+    'supabase/tests/proposal-0005.test.sql',
+  )
+  await p5ControlDb.close()
+  const p5MustFail = [
+    "message_role: 'staff' added, existing user/assistant rows preserved",
+    'functions: definer, fixed search_path, no PUBLIC/anon/authenticated EXECUTE, service_role only',
+    'send_staff_reply: validates content, inserts atomically, bumps conversation counters',
+    'resolve_handoff: requires a live session, only resolves an open handoff, keeps statuses consistent',
+  ]
+  console.log(
+    '\nNegative control for 0005 (same checks on 0004 only must fail):',
+  )
+  let p5ControlOk = true
+  for (const name of p5MustFail) {
+    const r = p5Control.find((x) => x.name === name)
+    const caught = r !== undefined && !r.ok
+    p5ControlOk &&= caught
+    console.log(`  ${caught ? 'PASS' : 'FAIL'}  fails without 0005: ${name}`)
+  }
+
   const passed = results.filter((r) => r.ok).length
   const proposalPassed = proposal.filter((r) => r.ok).length
   const amendedPassed = amended.filter((r) => r.ok).length
   const p3Passed = p3.filter((r) => r.ok).length
   const p4Passed = p4.filter((r) => r.ok).length
+  const p5Passed = p5.filter((r) => r.ok).length
   console.log(
     `\n${passed}/${results.length} checks passed; negative control ${controlOk ? 'passed' : 'FAILED'}; ` +
       `0002 proposal ${proposalPassed}/${proposal.length}; 0002+0002a ${amendedPassed}/${amended.length}; ` +
       `0003 ${p3Passed}/${p3.length}, 0003 negative control ${p3ControlOk ? 'passed' : 'FAILED'}; ` +
-      `0004 ${p4Passed}/${p4.length}, 0004 negative control ${p4ControlOk ? 'passed' : 'FAILED'}.`,
+      `0004 ${p4Passed}/${p4.length}, 0004 negative control ${p4ControlOk ? 'passed' : 'FAILED'}; ` +
+      `0005 ${p5Passed}/${p5.length}, 0005 negative control ${p5ControlOk ? 'passed' : 'FAILED'}.`,
   )
   console.log(
     'Not validated here: real concurrency (PGlite is single-connection: these\n' +
@@ -301,6 +351,8 @@ async function main() {
     !p3ControlOk ||
     p4Passed !== p4.length ||
     !p4ControlOk ||
+    p5Passed !== p5.length ||
+    !p5ControlOk ||
     gap.some((r) => !r.ok)
   )
     process.exit(1)

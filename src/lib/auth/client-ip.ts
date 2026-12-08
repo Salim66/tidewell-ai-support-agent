@@ -30,7 +30,7 @@ export function isTrustedProxyEnvironment(
   return env.VERCEL === '1'
 }
 
-export type RateLimitPurpose = 'staff-login' | 'verify' | 'cancel'
+export type RateLimitPurpose = 'staff-login' | 'verify' | 'cancel' | 'poll'
 
 /**
  * Client key for a database rate limit (staff_login, verify_order_access,

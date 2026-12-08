@@ -5,6 +5,8 @@ import type {
   Handoff,
   StaffBooking,
 } from '@/lib/staff/dashboard'
+import { HandoffActions } from '@/views/staff/HandoffActions'
+import { BookingActions } from '@/views/staff/BookingActions'
 
 function Badge({
   children,
@@ -51,7 +53,8 @@ export function StaffDashboard({
                   <th className="py-2 pr-4">Reason</th>
                   <th className="py-2 pr-4">Summary</th>
                   <th className="py-2 pr-4">Status</th>
-                  <th className="py-2">Conversation</th>
+                  <th className="py-2 pr-4">Conversation</th>
+                  <th className="py-2">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -70,13 +73,20 @@ export function StaffDashboard({
                         {h.status}
                       </Badge>
                     </td>
-                    <td className="py-2">
+                    <td className="py-2 pr-4">
                       <Link
                         href={`/staff/conversations/${h.conversation_id}`}
                         className="text-brand-700 underline"
                       >
                         View
                       </Link>
+                    </td>
+                    <td className="py-2">
+                      {h.status === 'open' ? (
+                        <HandoffActions handoffId={h.id} />
+                      ) : (
+                        <span className="text-xs text-slate-500">—</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -102,7 +112,8 @@ export function StaffDashboard({
                   <th className="py-2 pr-4">Appliance</th>
                   <th className="py-2 pr-4">Visit</th>
                   <th className="py-2 pr-4">Technician</th>
-                  <th className="py-2">Status</th>
+                  <th className="py-2 pr-4">Status</th>
+                  <th className="py-2">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -123,7 +134,7 @@ export function StaffDashboard({
                       {b.visit_date} {b.time_window}
                     </td>
                     <td className="py-2 pr-4">{b.technician}</td>
-                    <td className="py-2">
+                    <td className="py-2 pr-4">
                       <Badge
                         tone={
                           b.status === 'requested'
@@ -135,6 +146,9 @@ export function StaffDashboard({
                       >
                         {b.status}
                       </Badge>
+                    </td>
+                    <td className="py-2">
+                      <BookingActions bookingId={b.id} status={b.status} />
                     </td>
                   </tr>
                 ))}

@@ -19,7 +19,7 @@ vi.mock('@/lib/agent/run-agent', () => ({
   runAgent: vi.fn(async () => ({ text: 'Canned reply.', toolCalls: [] })),
 }))
 
-const { POST } = await import('./route')
+const { POST, GET } = await import('./route')
 const { runAgent } = await import('@/lib/agent/run-agent')
 
 /** SET LOCAL only applies for the rest of the current transaction. */
@@ -191,5 +191,88 @@ describe('POST /api/chat — regression: infra failure must not look like a bad 
       spy.mockRestore()
       h.db.setFailing(false)
     }
+  })
+})
+
+function getPoll(conversationId: string, after?: number) {
+  const qs = new URLSearchParams({ conversationId })
+  if (after !== undefined) qs.set('after', String(after))
+  return GET(new NextRequest(`http://localhost/api/chat?${qs}`))
+}
+
+describe('GET /api/chat — polling for staff replies', () => {
+  it('a malformed or missing conversationId is rejected', async () => {
+    const res = await GET(new NextRequest('http://localhost/api/chat'))
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'invalid_request' })
+  })
+
+  it('an unknown conversationId is reported as invalid_conversation', async () => {
+    const res = await getPoll(crypto.randomUUID())
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'invalid_conversation' })
+  })
+
+  it('returns the full history with no cursor, and only newer rows with one', async () => {
+    const first = await postTo({ message: 'Hi there.' })
+    const { conversationId } = (await first.json()) as {
+      conversationId: string
+      messageIds: { user: number; assistant: number }
+    }
+
+    const all = await getPoll(conversationId)
+    expect(all.status).toBe(200)
+    const allBody = (await all.json()) as {
+      status: string
+      messages: { id: number; role: string; content: string }[]
+    }
+    expect(allBody.status).toBe('open')
+    expect(allBody.messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+    // Never leaks tool_calls or any other internal field to the customer.
+    expect(allBody.messages[0]).toEqual({
+      id: expect.any(Number),
+      role: 'user',
+      content: 'Hi there.',
+      createdAt: expect.any(String),
+    })
+
+    const lastId = allBody.messages[1]!.id
+    const afterAll = await getPoll(conversationId, lastId)
+    expect((await afterAll.json()).messages).toEqual([])
+  })
+
+  it('a staff reply (inserted exactly as send_staff_reply would) is visible to a poll', async () => {
+    const first = await postTo({ message: 'Hi there.' })
+    const { conversationId } = (await first.json()) as {
+      conversationId: string
+    }
+    const before = await getPoll(conversationId)
+    const beforeIds = (
+      (await before.json()) as { messages: { id: number }[] }
+    ).messages.map((m) => m.id)
+    const cursor = Math.max(...beforeIds)
+
+    await asServiceRole(
+      `insert into tidewell.messages (conversation_id, role, content) values ($1, 'staff', $2)`,
+      [conversationId, 'We will call you back shortly.'],
+    )
+
+    const after = await getPoll(conversationId, cursor)
+    const afterBody = (await after.json()) as {
+      messages: { role: string; content: string }[]
+    }
+    expect(afterBody.messages).toEqual([
+      { id: expect.any(Number), role: 'staff', content: 'We will call you back shortly.', createdAt: expect.any(String) },
+    ])
+  })
+
+  it('is refused once a conversation is polled too fast', async () => {
+    const first = await postTo({ message: 'Hi there.' })
+    const { conversationId } = (await first.json()) as {
+      conversationId: string
+    }
+    const results = []
+    for (let i = 0; i < 10; i++) results.push(await getPoll(conversationId))
+    expect(results.some((r) => r.status === 429)).toBe(true)
   })
 })

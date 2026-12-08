@@ -18,7 +18,7 @@ const conversationRow = z.object({
 
 const messageRow = z.object({
   id: z.number(),
-  role: z.enum(['user', 'assistant']),
+  role: z.enum(['user', 'assistant', 'staff']),
   content: z.string(),
   tool_calls: z.array(z.unknown()),
   created_at: z.string(),

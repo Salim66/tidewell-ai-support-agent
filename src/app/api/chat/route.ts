@@ -4,10 +4,13 @@ import type { ModelMessage } from 'ai'
 import { getSupabase } from '@/lib/db/supabase'
 import { getBusinessNow } from '@/lib/clock'
 import {
+  getConversationUpdates,
   InvalidConversationError,
   requireConversation,
   startConversation,
 } from '@/lib/customer/conversations'
+import { clientKeyFor } from '@/lib/auth/client-ip'
+import { checkPollRateLimit } from '@/lib/customer/poll-rate-limit'
 import { runAgent } from '@/lib/agent/run-agent'
 import { logger } from '@/lib/logger'
 
@@ -136,17 +139,34 @@ export async function POST(req: NextRequest) {
     role: 'user' | 'assistant',
     content: string,
     toolCalls: unknown[] = [],
-  ) => {
-    await db.from('messages').insert({
-      conversation_id: conversationId,
-      role,
-      content,
-      tool_calls: toolCalls,
-    })
+  ): Promise<number | undefined> => {
+    const r = await db
+      .from('messages')
+      .insert({
+        conversation_id: conversationId,
+        role,
+        content,
+        tool_calls: toolCalls,
+      })
+      .select('id')
+      .single()
+    if (r.error) throw new Error(`message insert failed: ${r.error.code}`)
+    return z.object({ id: z.number() }).parse(r.data).id
   }
+  // messageIds lets the client poll strictly *after* what this response
+  // already delivered (GET /api/chat?after=...), so it never re-renders
+  // its own just-sent turn as a "new" staff/assistant message.
+  let messageIds: { user: number; assistant: number } | undefined
   try {
-    await insertAndCount('user', parsed.message)
-    await insertAndCount('assistant', result.text, result.toolCalls)
+    const userId = await insertAndCount('user', parsed.message)
+    const assistantId = await insertAndCount(
+      'assistant',
+      result.text,
+      result.toolCalls,
+    )
+    if (userId !== undefined && assistantId !== undefined) {
+      messageIds = { user: userId, assistant: assistantId }
+    }
     const newStatus = result.toolCalls.some(
       (t) => t.name === 'handoff_to_human',
     )
@@ -170,5 +190,60 @@ export async function POST(req: NextRequest) {
       ? 'handed_off'
       : status,
     reply: result.text,
+    messageIds,
   })
+}
+
+const getQuerySchema = z.object({
+  conversationId: z.uuid(),
+  after: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+})
+
+/**
+ * Read-only poll, used by the chat page to pick up staff replies (there is
+ * no streaming/websocket layer — see DECISIONS.md). Access is the same
+ * capability-URL model the POST handler already uses: knowledge of the
+ * server-issued conversation id (an unguessable UUID) is what "ownership"
+ * means here, exactly as it already does for every other customer action
+ * (booking cancellation, order verification). This is not a new oracle —
+ * POST already reveals whether an id is valid.
+ */
+export async function GET(req: NextRequest) {
+  let parsed
+  try {
+    parsed = getQuerySchema.parse(
+      Object.fromEntries(req.nextUrl.searchParams),
+    )
+  } catch {
+    return NextResponse.json({ error: 'invalid_request' }, { status: 400 })
+  }
+
+  const rateKey = `${clientKeyFor('poll', req.headers)}:${parsed.conversationId}`
+  if (!checkPollRateLimit(rateKey).allowed) {
+    return NextResponse.json(
+      { error: 'rate_limited' },
+      { status: 429, headers: { 'Retry-After': '2' } },
+    )
+  }
+
+  try {
+    const update = await getConversationUpdates(
+      parsed.conversationId,
+      parsed.after ?? 0,
+    )
+    return NextResponse.json({
+      conversationId: parsed.conversationId,
+      status: update.status,
+      messages: update.messages,
+    })
+  } catch (err) {
+    if (err instanceof InvalidConversationError) {
+      return NextResponse.json(
+        { error: 'invalid_conversation' },
+        { status: 400 },
+      )
+    }
+    logger.error('chat.poll_failed', err)
+    return NextResponse.json({ error: 'service_unavailable' }, { status: 503 })
+  }
 }

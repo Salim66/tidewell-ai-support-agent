@@ -35,6 +35,7 @@ const SEQUENCE = [
   'supabase/proposals/0002a_harden_booking_writes.sql',
   'supabase/proposals/0003_privilege_based_booking_security.sql',
   'supabase/proposals/0004_harden_staff_sessions_and_security_logs.sql',
+  'supabase/proposals/0005_staff_replies_and_handoff_resolution.sql',
 ]
 
 export interface PgError {

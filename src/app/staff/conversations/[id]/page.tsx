@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { requireStaff } from '@/lib/auth/session'
 import { getTranscript } from '@/lib/staff/dashboard'
 import { Transcript } from '@/views/staff/Transcript'
+import { ReplyForm } from '@/views/staff/ReplyForm'
 
 export default async function ConversationPage({
   params,
@@ -32,6 +33,9 @@ export default async function ConversationPage({
       ) : (
         <Transcript messages={messages} />
       )}
+      <div className="mt-6 border-t border-slate-200 pt-6">
+        <ReplyForm conversationId={parsedId.data} />
+      </div>
     </main>
   )
 }

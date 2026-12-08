@@ -1,4 +1,5 @@
 import { Card } from '@/components/ui/Card'
+import { Markdown } from '@/components/Markdown'
 import type { Message } from '@/lib/staff/dashboard'
 
 export function Transcript({ messages }: { messages: Message[] }) {
@@ -6,14 +7,28 @@ export function Transcript({ messages }: { messages: Message[] }) {
     <ol className="flex flex-col gap-3">
       {messages.map((m) => (
         <li key={m.id}>
-          <Card className={m.role === 'user' ? 'bg-slate-50' : 'bg-brand-50'}>
+          <Card
+            className={
+              m.role === 'user'
+                ? 'bg-slate-50'
+                : m.role === 'staff'
+                  ? 'bg-amber-50'
+                  : 'bg-brand-50'
+            }
+          >
             <div className="mb-1 flex items-center justify-between text-xs text-slate-500">
               <span className="font-medium">
-                {m.role === 'user' ? 'Customer' : 'Assistant'}
+                {m.role === 'user'
+                  ? 'Customer'
+                  : m.role === 'staff'
+                    ? 'Office (you)'
+                    : 'Assistant'}
               </span>
               <span>{new Date(m.created_at).toLocaleString()}</span>
             </div>
-            <p className="text-sm whitespace-pre-wrap">{m.content}</p>
+            <div className="text-sm whitespace-pre-wrap">
+              {m.role === 'user' ? m.content : <Markdown text={m.content} />}
+            </div>
             {m.tool_calls.length > 0 && (
               <details className="mt-2 text-xs text-slate-500">
                 <summary className="cursor-pointer">
