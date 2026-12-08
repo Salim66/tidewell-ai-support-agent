@@ -1,0 +1,24 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# env files (secrets) — only .env.example is committed
+.env
+.env.*
+!.env.example
+
+# client source data and anything generated from it: never committed
+# (customer details, internal notes, technician phone numbers)
+data/source/
+data/clean/
+
+# misc
+.DS_Store
+*.log
+.vercel
+coverage/
