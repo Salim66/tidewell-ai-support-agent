@@ -1,11 +1,20 @@
 import { logoutAction } from '@/app/staff/actions'
 import { Button } from '@/components/ui/Button'
-import { Card } from '@/components/ui/Card'
 import { requireStaff } from '@/lib/auth/session'
+import {
+  listBookings,
+  listConversations,
+  listHandoffs,
+} from '@/lib/staff/dashboard'
+import { StaffDashboard } from '@/views/staff/StaffDashboard'
 
-// Placeholder until Milestone 6 renders views/staff/StaffDashboard here.
 export default async function StaffPage() {
   await requireStaff()
+  const [conversations, handoffs, bookings] = await Promise.all([
+    listConversations(),
+    listHandoffs(),
+    listBookings(),
+  ])
 
   return (
     <main className="mx-auto max-w-5xl p-6">
@@ -17,11 +26,11 @@ export default async function StaffPage() {
           </Button>
         </form>
       </div>
-      <Card>
-        <p className="text-sm text-slate-600">
-          Conversations, handoffs and bookings will appear here.
-        </p>
-      </Card>
+      <StaffDashboard
+        conversations={conversations}
+        handoffs={handoffs}
+        bookings={bookings}
+      />
     </main>
   )
 }

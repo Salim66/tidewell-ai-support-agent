@@ -18,7 +18,9 @@
     "test:migration": "tsx scripts/test-migration.ts",
     "verify": "npm run typecheck && npm run lint && npm test && npm run test:migration",
     "data:clean": "tsx scripts/clean-orders.ts",
-    "data:check": "tsx scripts/check-clean-data.ts"
+    "data:check": "tsx scripts/check-clean-data.ts",
+    "eval": "vitest run --config evals/vitest.config.ts",
+    "seed:orders": "tsx --env-file=.env scripts/seed-orders.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.130",
@@ -28,6 +30,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "next": "16.4.6",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
@@ -38,6 +41,7 @@
     "@electric-sql/pglite": "0.6.2",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^22.20.7",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "csv-parse": "^7.0.3",

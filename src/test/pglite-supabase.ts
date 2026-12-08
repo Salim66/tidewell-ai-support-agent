@@ -13,8 +13,9 @@ import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto'
  *
  * It implements only what the application uses:
  *   rpc(fn, args) [.single()]
- *   from(table).select(cols).eq(col, value).maybeSingle()
+ *   from(table).select(cols).eq/.in/.gte/.lt(...) [.maybeSingle()] (awaitable)
  *   from(table).insert(row).select(cols).single()
+ *   from(table).update(row).eq(col, value) (awaitable)
  */
 
 const root = join(__dirname, '..', '..')
@@ -132,27 +133,78 @@ export async function createTestDatabase() {
     }
   }
 
+  type FilterOp = 'eq' | 'in' | 'gte' | 'lt'
+  interface Filter {
+    col: string
+    op: FilterOp
+    value: unknown
+  }
+
+  function whereClause(filters: Filter[], paramsOut: unknown[]): string {
+    if (!filters.length) return ''
+    const parts = filters.map((f) => {
+      if (f.op === 'in') {
+        const arr = f.value as unknown[]
+        const placeholders = arr.map((v) => {
+          paramsOut.push(v)
+          return `$${paramsOut.length}`
+        })
+        return `${f.col} in (${placeholders.join(', ')})`
+      }
+      paramsOut.push(f.value)
+      const opSql = { eq: '=', gte: '>=', lt: '<' }[f.op]
+      return `${f.col} ${opSql} $${paramsOut.length}`
+    })
+    return ` where ${parts.join(' and ')}`
+  }
+
   function from(table: string) {
     calls.push({ kind: 'from', name: table })
     if (!/^[a-z_]+$/.test(table)) throw new Error('bad table name')
     return {
       select(cols: string) {
-        const filters: [string, unknown][] = []
+        const filters: Filter[] = []
+        let orderBy = ''
         const builder = {
           eq(col: string, value: unknown) {
-            filters.push([col, value])
+            filters.push({ col, op: 'eq', value })
             return builder
           },
-          async maybeSingle(): Promise<Result> {
-            const where = filters
-              .map(([c], i) => `${c} = $${i + 1}`)
-              .join(' and ')
-            const r = await asServiceRole(
-              `select ${cols} from tidewell.${table}${where ? ` where ${where}` : ''} limit 2`,
-              filters.map(([, v]) => v),
+          in(col: string, value: unknown[]) {
+            filters.push({ col, op: 'in', value })
+            return builder
+          },
+          gte(col: string, value: unknown) {
+            filters.push({ col, op: 'gte', value })
+            return builder
+          },
+          lt(col: string, value: unknown) {
+            filters.push({ col, op: 'lt', value })
+            return builder
+          },
+          order(col: string, opts?: { ascending?: boolean }) {
+            orderBy = `${col} ${opts?.ascending === false ? 'desc' : 'asc'}`
+            return builder
+          },
+          async run(): Promise<Result<Record<string, unknown>[]>> {
+            const params: unknown[] = []
+            const where = whereClause(filters, params)
+            const order = orderBy ? ` order by ${orderBy}` : ''
+            return asServiceRole(
+              `select ${cols} from tidewell.${table}${where}${order}`,
+              params,
             )
+          },
+          async maybeSingle(): Promise<Result> {
+            const r = await builder.run()
             if (r.error || !r.data) return r
             return { data: r.data[0] ?? null, error: null }
+          },
+          then(
+            onFulfilled: (r: Result<Record<string, unknown>[]>) => unknown,
+            onRejected?: (e: unknown) => unknown,
+          ) {
+            return builder.run().then(onFulfilled, onRejected)
           },
         }
         return builder
@@ -178,6 +230,33 @@ export async function createTestDatabase() {
             }
           },
         }
+      },
+      update(row: Record<string, unknown>) {
+        const filters: Filter[] = []
+        const builder = {
+          eq(col: string, value: unknown) {
+            filters.push({ col, op: 'eq', value })
+            return builder
+          },
+          then(
+            onFulfilled: (r: Result) => unknown,
+            onRejected?: (e: unknown) => unknown,
+          ) {
+            const run = async (): Promise<Result> => {
+              const keys = Object.keys(row)
+              const params: unknown[] = keys.map((k) => row[k])
+              const set = keys.map((k, i) => `${k} = $${i + 1}`).join(', ')
+              const where = whereClause(filters, params)
+              const r = await asServiceRole(
+                `update tidewell.${table} set ${set}${where}`,
+                params,
+              )
+              return { data: null, error: r.error }
+            }
+            return run().then(onFulfilled, onRejected)
+          },
+        }
+        return builder
       },
     }
   }

@@ -1,0 +1,150 @@
+import { NextResponse, type NextRequest } from 'next/server'
+import { z } from 'zod'
+import type { ModelMessage } from 'ai'
+import { getSupabase } from '@/lib/db/supabase'
+import { getBusinessNow } from '@/lib/clock'
+import {
+  requireConversation,
+  startConversation,
+} from '@/lib/customer/conversations'
+import { runAgent } from '@/lib/agent/run-agent'
+import { logger } from '@/lib/logger'
+
+/**
+ * Customer chat endpoint: one request per message (no server-sent
+ * streaming — the brief does not require it, and it keeps the eval
+ * runner, which calls runAgent() the same way, simple).
+ *
+ * Every message is persisted (customer and assistant, with tool_calls),
+ * so the staff view shows the full transcript, matching what the agent
+ * actually saw and did.
+ */
+
+const MAX_CONVERSATION_MESSAGES = 40
+
+const bodySchema = z.object({
+  conversationId: z.uuid().optional(),
+  message: z.string().min(1).max(4000),
+})
+
+export async function POST(req: NextRequest) {
+  let parsed
+  try {
+    parsed = bodySchema.parse(await req.json())
+  } catch {
+    return NextResponse.json({ error: 'invalid_request' }, { status: 400 })
+  }
+
+  const db = getSupabase()
+  let conversationId: string
+  try {
+    conversationId = parsed.conversationId
+      ? await requireConversation(parsed.conversationId)
+      : await startConversation()
+  } catch {
+    return NextResponse.json({ error: 'invalid_conversation' }, { status: 400 })
+  }
+
+  const convRow = await db
+    .from('conversations')
+    .select('status, message_count')
+    .eq('id', conversationId)
+    .maybeSingle()
+  if (convRow.error || !convRow.data) {
+    return NextResponse.json(
+      { error: 'conversation_not_found' },
+      { status: 404 },
+    )
+  }
+  const status = (convRow.data as { status: string; message_count: number })
+    .status
+  const messageCount = (
+    convRow.data as { status: string; message_count: number }
+  ).message_count
+
+  if (status === 'handed_off') {
+    return NextResponse.json({
+      conversationId,
+      status: 'handed_off',
+      reply:
+        'This conversation has been passed to our office. They reply within one business day — call (555) 010-0100 if it is urgent.',
+    })
+  }
+  if (messageCount >= MAX_CONVERSATION_MESSAGES) {
+    await db.from('handoffs').insert({
+      conversation_id: conversationId,
+      reason: 'other',
+      summary:
+        'Conversation reached the message limit and was handed to the office automatically.',
+    })
+    await db
+      .from('conversations')
+      .update({ status: 'handed_off' })
+      .eq('id', conversationId)
+    return NextResponse.json({
+      conversationId,
+      status: 'handed_off',
+      reply:
+        'This conversation has gone on a while, so I have passed it to our office — they will follow up. You can also call (555) 010-0100.',
+    })
+  }
+
+  const history = await db
+    .from('messages')
+    .select('role, content')
+    .eq('conversation_id', conversationId)
+    .order('id', { ascending: true })
+  const modelHistory: ModelMessage[] = (
+    (history.data as
+      { role: 'user' | 'assistant'; content: string }[] | null) ?? []
+  ).map((m) => ({ role: m.role, content: m.content }))
+
+  const now = getBusinessNow()
+  const result = await runAgent({
+    history: modelHistory,
+    userMessage: parsed.message,
+    context: { headers: req.headers, conversationId, now },
+  })
+
+  const insertAndCount = async (
+    role: 'user' | 'assistant',
+    content: string,
+    toolCalls: unknown[] = [],
+  ) => {
+    await db
+      .from('messages')
+      .insert({
+        conversation_id: conversationId,
+        role,
+        content,
+        tool_calls: toolCalls,
+      })
+  }
+  try {
+    await insertAndCount('user', parsed.message)
+    await insertAndCount('assistant', result.text, result.toolCalls)
+    const newStatus = result.toolCalls.some(
+      (t) => t.name === 'handoff_to_human',
+    )
+      ? 'handed_off'
+      : status
+    await db
+      .from('conversations')
+      .update({
+        message_count: messageCount + 2,
+        status: newStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', conversationId)
+  } catch (err) {
+    logger.error('chat.persist_failed', err)
+  }
+
+  return NextResponse.json({
+    conversationId,
+    status: result.toolCalls.some((t) => t.name === 'handoff_to_human')
+      ? 'handed_off'
+      : status,
+    reply: result.text,
+  })
+}
