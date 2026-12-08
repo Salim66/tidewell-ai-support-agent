@@ -125,8 +125,15 @@ export async function POST(req: NextRequest) {
     .order('id', { ascending: true })
   const modelHistory: ModelMessage[] = (
     (history.data as
-      { role: 'user' | 'assistant'; content: string }[] | null) ?? []
-  ).map((m) => ({ role: m.role, content: m.content }))
+      | { role: 'user' | 'assistant' | 'staff'; content: string }[]
+      | null) ?? []
+  ).map((m) => ({
+    // The model SDK only accepts system/user/assistant/tool. A staff
+    // reply (proposal 0005) is business-side context for the agent, same
+    // as its own prior turns, so it is presented as 'assistant'.
+    role: m.role === 'staff' ? 'assistant' : m.role,
+    content: m.content,
+  }))
 
   const now = getBusinessNow()
   const result = await runAgent({

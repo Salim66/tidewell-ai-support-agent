@@ -121,6 +121,25 @@ describe('POST /api/chat — conversation creation and reuse', () => {
     expect(conv.rows[0]!.message_count).toBe(4)
   })
 
+  it('a staff reply (role=staff) in history does not crash the agent, and reaches it as assistant context', async () => {
+    const first = await postTo({ message: 'Hi there.' })
+    const { conversationId } = (await first.json()) as {
+      conversationId: string
+    }
+    await asServiceRole(
+      `insert into tidewell.messages (conversation_id, role, content) values ($1, 'staff', $2)`,
+      [conversationId, 'This is Lena from the office, following up.'],
+    )
+
+    const second = await postTo({ conversationId, message: 'Thanks!' })
+    expect(second.status).toBe(200)
+    expect(vi.mocked(runAgent).mock.calls[1]![0].history).toEqual([
+      { role: 'user', content: 'Hi there.' },
+      { role: 'assistant', content: 'Canned reply.' },
+      { role: 'assistant', content: 'This is Lena from the office, following up.' },
+    ])
+  })
+
   it('a conversationId the server never issued is reported as invalid_conversation, not a server error', async () => {
     const res = await postTo({
       conversationId: crypto.randomUUID(),
